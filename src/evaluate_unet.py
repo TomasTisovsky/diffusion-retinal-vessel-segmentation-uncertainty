@@ -2,41 +2,37 @@ import argparse
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader
 
-from .dataset import load_fives_datasets
-from .train_unet import evaluate
+from .evaluation import evaluate_model
 from .unet import UNet
 
 
 DEFAULT_CHECKPOINT = Path(__file__).resolve().parents[1] / "checkpoints" / "unet.pt"
 
 
+def load_unet(path: Path) -> tuple[UNet, dict]:
+    """Load a U-Net checkpoint, including the first one saved without a config."""
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    config = checkpoint.get("config", {"model": "unet", "channels": 16, "size": 512})
+    model = UNet(config["channels"])
+    model.load_state_dict(checkpoint["model_state_dict"])
+    return model.eval(), config
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate a trained FIVES U-Net.")
+    parser = argparse.ArgumentParser(description="Evaluate a trained FIVES U-Net at 2048 px.")
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--split", choices=("val", "test"), default="val")
+    parser.add_argument("--limit", type=int)
     args = parser.parse_args()
-
     if not args.checkpoint.is_file():
         parser.error(f"Checkpoint not found: {args.checkpoint}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    model = UNet()
-    model.load_state_dict(checkpoint["model_state_dict"])
+    model, config = load_unet(args.checkpoint)
     model.to(device)
-
-    dataset = load_fives_datasets()[args.split]
-    batches = DataLoader(dataset, batch_size=1, shuffle=False)
-    print(
-        f"Evaluating {args.checkpoint.name} from epoch {checkpoint['epoch']} "
-        f"on {args.split} ({len(dataset)} images) using {device}.",
-        flush=True,
-    )
-    dice, sensitivity = evaluate(model, batches, device)
-    print(f"Mean Dice:        {dice:.4f}")
-    print(f"Mean sensitivity: {sensitivity:.4f}")
+    evaluate_model(lambda image: model(image.to(device)).sigmoid(), args.checkpoint.stem,
+                   args.split, size=config["size"], limit=args.limit)
 
 
 if __name__ == "__main__":

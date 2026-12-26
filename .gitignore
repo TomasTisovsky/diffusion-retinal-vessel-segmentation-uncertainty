@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 data/raw/
+data/processed/
 outputs/
 checkpoints/
 docs/*

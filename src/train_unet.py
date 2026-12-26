@@ -1,8 +1,11 @@
 import argparse
+import csv
+import time
 from pathlib import Path
 
+import numpy as np
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
@@ -22,7 +25,7 @@ def segmentation_loss(logits: Tensor, masks: Tensor) -> Tensor:
 
 
 @torch.inference_mode()
-def evaluate(model: UNet, batches: DataLoader, device: torch.device) -> tuple[float, float]:
+def evaluate(model: nn.Module, batches: DataLoader, device: torch.device) -> tuple[float, float]:
     model.eval()
     sums = torch.zeros(2, device=device)
     count = 0
@@ -42,63 +45,76 @@ def evaluate(model: UNet, batches: DataLoader, device: torch.device) -> tuple[fl
     return dice, sensitivity
 
 
-@torch.inference_mode()
-def save_preview(model, samples, device, output):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+def fit(
+    model: nn.Module,
+    run: str,
+    config: dict,
+    *,
+    size: int = 512,
+    crop: int | None = None,
+    kind: str = "input",
+    epochs: int = 80,
+    batch_size: int = 4,
+    learning_rate: float = 1e-3,
+    validate_every: int = 1,
+    smoke: bool = False,
+    resume: bool = False,
+) -> float:
+    """Train a one-channel segmentation model and keep the best validation Dice.
 
-    model.eval()
-    figure, axes = plt.subplots(len(samples), 3, figsize=(8, 10), layout="constrained")
-    for row, (image, mask) in zip(axes, samples):
-        prediction = (model(image.unsqueeze(0).to(device))[0, 0] > 0).cpu()
-        for axis, pixels, title in zip(
-            row, (image[0], mask[0], prediction), ("Input", "Reference", "Prediction")
-        ):
-            axis.imshow(pixels, cmap="gray", vmin=0, vmax=1)
-            axis.set_title(title)
-            axis.axis("off")
-    figure.savefig(output, dpi=130)
-    plt.close(figure)
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Train a binary FIVES U-Net.")
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--smoke", action="store_true", help="Fit four training pairs.")
-    args = parser.parse_args()
-    if args.epochs < 1:
-        parser.error("--epochs must be positive.")
-
+    Writes checkpoints/<run>.pt (best), <run>_last.pt (for --resume) and
+    outputs/training/<run>.csv.
+    """
     torch.manual_seed(42)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    datasets = load_fives_datasets()
-    training = datasets["train"]
-    validation = datasets["val"]
-    if args.smoke:
-        training = [training[index] for index in range(4)]
-        validation = training
+    if smoke:
+        run += "_smoke"
+    best_path = ROOT / "checkpoints" / f"{run}.pt"
+    last_path = ROOT / "checkpoints" / f"{run}_last.pt"
+    log_path = ROOT / "outputs" / "training" / f"{run}.csv"
+    if best_path.exists() and not (resume or smoke):
+        raise FileExistsError(f"{best_path} exists. Use --resume or another --run name.")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    best_path.parent.mkdir(parents=True, exist_ok=True)
 
-    train_batches = DataLoader(training, batch_size=1, shuffle=True)
-    eval_batches = DataLoader(validation, batch_size=1)
-    model = UNet().to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    scaler = torch.cuda.amp.GradScaler(enabled=device.type == "cuda")
-    run = "unet_smoke" if args.smoke else "unet"
-    checkpoint = ROOT / "checkpoints" / f"{run}.pt"
-    checkpoint.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Device: {device}; train: {len(training)}; evaluation: {len(validation)}", flush=True)
+    datasets = load_fives_datasets(size=(size, size), kind=kind)
+    training, validation = datasets["train"], datasets["val"]
+    if smoke:
+        training.pairs = training.pairs[:4]
+        validation.pairs = training.pairs
+    training.preload()
+    validation.preload()
+    if not smoke:
+        training.for_training(crop)
+    train_batches = DataLoader(training, batch_size=batch_size, shuffle=True,
+                               drop_last=not smoke, pin_memory=True)
+    eval_batches = DataLoader(validation, batch_size=1, pin_memory=True)
 
-    if args.smoke:
-        initial_dice, _ = evaluate(model, eval_batches, device)
-        print(f"Initial training subset Dice: {initial_dice:.4f}", flush=True)
+    model = model.to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs, learning_rate / 100)
+    scaler = torch.amp.GradScaler(device.type, enabled=device.type == "cuda")
+    start, best_dice = 1, -1.0
+    if resume:
+        state = torch.load(last_path, map_location=device, weights_only=True)
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        schedule.load_state_dict(state["schedule"])
+        scaler.load_state_dict(state["scaler"])
+        start, best_dice = state["epoch"] + 1, state["best_dice"]
+    else:
+        with log_path.open("w", newline="") as file:
+            csv.writer(file).writerow(["epoch", "loss", "val_dice", "val_sensitivity", "seconds"])
+    print(f"{run}: {device}, train {len(training)}, val {len(validation)}, "
+          f"parameters {sum(p.numel() for p in model.parameters()):,}", flush=True)
 
-    best_dice = -1.0
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start, epochs + 1):
+        began = time.time()
         model.train()
         loss_sum = torch.zeros((), device=device)
         for images, masks in train_batches:
-            images, masks = images.to(device), masks.to(device)
+            images = images.to(device, non_blocking=True)
+            masks = masks.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device.type, enabled=device.type == "cuda"):
                 loss = segmentation_loss(model(images), masks)
@@ -106,31 +122,52 @@ def main() -> None:
             scaler.step(optimizer)
             scaler.update()
             loss_sum += loss.detach()
+        schedule.step()
+        mean_loss = loss_sum.item() / len(train_batches)
+        if not np.isfinite(mean_loss):
+            raise RuntimeError(f"Loss is not finite in epoch {epoch}.")
 
-        dice, sensitivity = evaluate(model, eval_batches, device)
-        print(
-            f"Epoch {epoch:02d} | loss {loss_sum.item() / len(train_batches):.4f} "
-            f"| Dice {dice:.4f} | sensitivity {sensitivity:.4f}",
-            flush=True,
-        )
-        if dice > best_dice:
-            best_dice = dice
-            torch.save(
-                {"model_state_dict": model.state_dict(), "epoch": epoch, "dice": dice},
-                checkpoint,
-            )
-
-    if args.smoke:
-        output = ROOT / "outputs" / run / "comparison.png"
-        output.parent.mkdir(parents=True, exist_ok=True)
-        state = torch.load(checkpoint, map_location=device, weights_only=True)
-        model.load_state_dict(state["model_state_dict"])
-        save_preview(model, training, device, output)
+        if epoch % validate_every == 0 or epoch == epochs:
+            dice, sensitivity = evaluate(model, eval_batches, device)
+            with log_path.open("a", newline="") as file:
+                csv.writer(file).writerow([epoch, f"{mean_loss:.5f}", f"{dice:.5f}",
+                                           f"{sensitivity:.5f}", f"{time.time() - began:.1f}"])
+            print(f"Epoch {epoch:03d} | loss {mean_loss:.4f} | Dice {dice:.4f} "
+                  f"| sensitivity {sensitivity:.4f} | {time.time() - began:.0f} s", flush=True)
+            if dice > best_dice:
+                best_dice = dice
+                torch.save({"model_state_dict": model.state_dict(), "epoch": epoch, "dice": dice,
+                            "config": {**config, "size": size, "crop": crop, "kind": kind,
+                                       "epochs": epochs, "batch_size": batch_size,
+                                       "learning_rate": learning_rate}}, best_path)
+        torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                    "schedule": schedule.state_dict(), "scaler": scaler.state_dict(),
+                    "epoch": epoch, "best_dice": best_dice}, last_path)
 
     if device.type == "cuda":
-        peak_mib = torch.cuda.max_memory_allocated() / 1024**2
+        peak_mib = torch.cuda.max_memory_reserved() / 1024**2
         print(f"Peak PyTorch CUDA memory: {peak_mib:.0f} MiB")
-    print(f"Best Dice: {best_dice:.4f}; checkpoint: {checkpoint.relative_to(ROOT)}")
+    print(f"Best Dice: {best_dice:.4f}; checkpoint: {best_path.relative_to(ROOT)}", flush=True)
+    return best_dice
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train a binary FIVES U-Net.")
+    parser.add_argument("--run", default="unet_512", help="Name of the checkpoint and log.")
+    parser.add_argument("--size", type=int, default=512)
+    parser.add_argument("--crop", type=int, help="Train on random crops of this size.")
+    parser.add_argument("--channels", type=int, default=32)
+    parser.add_argument("--epochs", type=int, default=80)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--validate-every", type=int, default=1)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--smoke", action="store_true", help="Fit four training pairs.")
+    args = parser.parse_args()
+    if args.epochs < 1:
+        parser.error("--epochs must be positive.")
+    fit(UNet(args.channels), args.run, {"model": "unet", "channels": args.channels},
+        size=args.size, crop=args.crop, epochs=args.epochs, batch_size=args.batch_size,
+        validate_every=args.validate_every, smoke=args.smoke, resume=args.resume)
 
 
 if __name__ == "__main__":
